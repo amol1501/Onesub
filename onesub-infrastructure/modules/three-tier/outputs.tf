@@ -3,7 +3,7 @@ output "frontend_public_ip" {
 }
 
 output "backend_internal_load_balancer_ip" {
-  value = azurerm_lb.three_tier.frontend_ip_configuration[1].private_ip_address
+  value = azurerm_lb.backend.frontend_ip_configuration[0].private_ip_address
 }
 
 output "postgres_fqdn" {

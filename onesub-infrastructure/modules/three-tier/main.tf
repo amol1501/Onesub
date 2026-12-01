@@ -131,6 +131,15 @@ resource "azurerm_lb" "three_tier" {
     public_ip_address_id = azurerm_public_ip.three_tier.id
   }
 
+  tags = var.tags
+}
+
+resource "azurerm_lb" "backend" {
+  name                = "${var.name_prefix}-backend-lb"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  sku                 = "Standard"
+
   frontend_ip_configuration {
     name                          = "backend-private"
     subnet_id                     = azurerm_subnet.backend.id
@@ -148,6 +157,11 @@ resource "azurerm_lb_backend_address_pool" "frontend" {
 
 resource "azurerm_lb_backend_address_pool" "backend" {
   name            = "${var.name_prefix}-backend-pool"
+  loadbalancer_id = azurerm_lb.backend.id
+}
+
+resource "azurerm_lb_backend_address_pool" "backend_egress" {
+  name            = "${var.name_prefix}-backend-egress-pool"
   loadbalancer_id = azurerm_lb.three_tier.id
 }
 
@@ -160,7 +174,7 @@ resource "azurerm_lb_probe" "frontend" {
 
 resource "azurerm_lb_probe" "backend" {
   name            = "${var.name_prefix}-backend-api"
-  loadbalancer_id = azurerm_lb.three_tier.id
+  loadbalancer_id = azurerm_lb.backend.id
   protocol        = "Tcp"
   port            = 8080
 }
@@ -193,7 +207,7 @@ resource "azurerm_lb_rule" "frontend_http" {
 
 resource "azurerm_lb_rule" "backend_api" {
   name                           = "${var.name_prefix}-backend-api"
-  loadbalancer_id                = azurerm_lb.three_tier.id
+  loadbalancer_id                = azurerm_lb.backend.id
   protocol                       = "Tcp"
   frontend_port                  = 8080
   backend_port                   = 8080
@@ -222,7 +236,7 @@ resource "azurerm_lb_outbound_rule" "backend" {
   name                     = "${var.name_prefix}-backend-egress"
   loadbalancer_id          = azurerm_lb.three_tier.id
   protocol                 = "All"
-  backend_address_pool_id  = azurerm_lb_backend_address_pool.backend.id
+  backend_address_pool_id  = azurerm_lb_backend_address_pool.backend_egress.id
   allocated_outbound_ports = 1024
   enable_tcp_reset         = true
   idle_timeout_in_minutes  = 15
@@ -246,7 +260,7 @@ resource "azurerm_storage_account" "artifacts" {
   network_rules {
     default_action             = "Deny"
     bypass                     = ["AzureServices"]
-    ip_rules                   = [var.admin_cidr]
+    ip_rules                   = [cidrhost(var.admin_cidr, 0)]
     virtual_network_subnet_ids = [azurerm_subnet.frontend.id, azurerm_subnet.backend.id]
   }
 
@@ -472,10 +486,13 @@ resource "azurerm_linux_virtual_machine_scale_set" "backend" {
     primary = true
 
     ip_configuration {
-      name                                   = "internal"
-      primary                                = true
-      subnet_id                              = azurerm_subnet.backend.id
-      load_balancer_backend_address_pool_ids = [azurerm_lb_backend_address_pool.backend.id]
+      name      = "internal"
+      primary   = true
+      subnet_id = azurerm_subnet.backend.id
+      load_balancer_backend_address_pool_ids = [
+        azurerm_lb_backend_address_pool.backend.id,
+        azurerm_lb_backend_address_pool.backend_egress.id,
+      ]
     }
   }
 

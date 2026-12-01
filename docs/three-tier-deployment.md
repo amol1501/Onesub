@@ -5,7 +5,9 @@ This repository deploys OneSub as a three-tier application:
 - The frontend VMSS serves the React build with Nginx and terminates HTTPS.
 - The backend VMSS runs the Spring Boot executable JAR directly under Java 21
   and systemd; the JAR includes embedded Tomcat.
-- A private Standard Load Balancer connects Nginx to the backend.
+- A public Standard Load Balancer serves frontend HTTP/HTTPS and provides
+  outbound connectivity; a separate private Standard Load Balancer exposes
+  the backend API only to the frontend subnet.
 - PostgreSQL Flexible Server stores application data.
 - CI publishes a versioned backend Maven package to Azure Artifacts. CD
   downloads that package, builds the frontend, runs Flyway, and copies release
