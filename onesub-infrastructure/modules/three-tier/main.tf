@@ -218,22 +218,8 @@ resource "azurerm_lb_rule" "backend_api" {
   disable_outbound_snat          = true
 }
 
-resource "azurerm_lb_outbound_rule" "frontend" {
-  name                     = "${var.name_prefix}-frontend-egress"
-  loadbalancer_id          = azurerm_lb.three_tier.id
-  protocol                 = "All"
-  backend_address_pool_id  = azurerm_lb_backend_address_pool.frontend.id
-  allocated_outbound_ports = 1024
-  enable_tcp_reset         = true
-  idle_timeout_in_minutes  = 15
-
-  frontend_ip_configuration {
-    name = "public"
-  }
-}
-
-resource "azurerm_lb_outbound_rule" "backend" {
-  name                     = "${var.name_prefix}-backend-egress"
+resource "azurerm_lb_outbound_rule" "egress" {
+  name                     = "${var.name_prefix}-egress"
   loadbalancer_id          = azurerm_lb.three_tier.id
   protocol                 = "All"
   backend_address_pool_id  = azurerm_lb_backend_address_pool.backend_egress.id
@@ -271,6 +257,8 @@ resource "azurerm_storage_container" "artifacts" {
   name                  = "onesub-artifacts"
   storage_account_name  = azurerm_storage_account.artifacts.name
   container_access_type = "private"
+
+  depends_on = [azurerm_role_assignment.jenkins_artifacts]
 }
 
 resource "azurerm_key_vault" "frontend" {
@@ -427,10 +415,13 @@ resource "azurerm_linux_virtual_machine_scale_set" "frontend" {
     primary = true
 
     ip_configuration {
-      name                                   = "internal"
-      primary                                = true
-      subnet_id                              = azurerm_subnet.frontend.id
-      load_balancer_backend_address_pool_ids = [azurerm_lb_backend_address_pool.frontend.id]
+      name      = "internal"
+      primary   = true
+      subnet_id = azurerm_subnet.frontend.id
+      load_balancer_backend_address_pool_ids = [
+        azurerm_lb_backend_address_pool.frontend.id,
+        azurerm_lb_backend_address_pool.backend_egress.id,
+      ]
     }
   }
 
