@@ -350,6 +350,7 @@ resource "azurerm_postgresql_flexible_server" "onesub" {
   resource_group_name           = var.resource_group_name
   location                      = var.location
   version                       = "16"
+  zone                          = "2"
   administrator_login           = var.postgres_admin_username
   administrator_password        = var.postgres_admin_password
   sku_name                      = var.postgres_sku_name
