@@ -90,9 +90,9 @@ variable "postgres_admin_password" {
 }
 
 variable "postgres_sku_name" {
-  description = "Burstable PostgreSQL Flexible Server SKU."
+  description = "Compute SKU for the PostgreSQL Flexible Server."
   type        = string
-  default     = "B_Standard_B2s"
+  default     = "GP_Standard_D2s_v3"
 }
 
 variable "postgres_storage_mb" {
