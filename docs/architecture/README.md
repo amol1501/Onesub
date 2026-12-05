@@ -7,9 +7,18 @@ This document includes two diagrams:
 2. **Enterprise target** — a recommended future design, not a description of
    resources currently deployed.
 
-The diagrams use Mermaid so they can be reviewed in GitHub. To create a
-presentation diagram with official Azure product logos, see
+The current and proposed architecture diagrams below use Mermaid for GitHub
+preview. For the editable draw.io diagram with official Azure product logos, see
 [Azure icons and diagram assets](#azure-icons-and-diagram-assets).
+
+The editable draw.io file has two pages: **User Journey** explains the app
+experience, and **Deployment Model & Security** shows the Azure network,
+resources, and security findings. Open
+[onesub-azure-security-architecture.drawio](./onesub-azure-security-architecture.drawio)
+in [draw.io](https://app.diagrams.net/) and switch pages using the tabs at the
+bottom. The deployment page reflects this repository's Terraform
+configuration; security findings are called out separately from controls
+currently implemented.
 
 ## Current deployment
 
