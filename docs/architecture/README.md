@@ -20,6 +20,10 @@ bottom. The deployment page reflects this repository's Terraform
 configuration; security findings are called out separately from controls
 currently implemented.
 
+For a step-by-step explanation of the Azure portal resource order, Terraform
+mapping, and Jenkins release flow, see the
+[Azure Portal to Terraform learning guide](./azure-portal-and-terraform-learning-guide.md).
+
 ## Current deployment
 
 ```mermaid
