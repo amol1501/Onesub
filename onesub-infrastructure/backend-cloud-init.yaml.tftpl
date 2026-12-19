@@ -14,6 +14,7 @@ write_files:
       ONESUB_STORAGE_CONTAINER=${storage_container}
       ONESUB_KEY_VAULT=${backend_vault_name}
       ONESUB_POSTGRES_FQDN=${postgres_fqdn}
+      ONESUB_OTEL_OTLP_ENDPOINT=${dynatrace_otlp_endpoint}
   - path: /usr/local/bin/onesub-refresh.py
     owner: root:root
     permissions: "0750"

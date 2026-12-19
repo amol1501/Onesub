@@ -457,11 +457,12 @@ resource "azurerm_linux_virtual_machine_scale_set" "backend" {
   upgrade_mode                    = "Manual"
   overprovision                   = false
   custom_data = base64encode(templatefile("${path.root}/backend-cloud-init.yaml.tftpl", {
-    storage_account_name = azurerm_storage_account.artifacts.name
-    storage_container    = azurerm_storage_container.artifacts.name
-    backend_vault_name   = azurerm_key_vault.backend.name
-    postgres_fqdn        = azurerm_postgresql_flexible_server.onesub.fqdn
-    refresh_script_b64   = base64encode(file("${path.root}/scripts/refresh-node.py"))
+    storage_account_name    = azurerm_storage_account.artifacts.name
+    storage_container       = azurerm_storage_container.artifacts.name
+    backend_vault_name      = azurerm_key_vault.backend.name
+    postgres_fqdn           = azurerm_postgresql_flexible_server.onesub.fqdn
+    dynatrace_otlp_endpoint = var.dynatrace_otlp_endpoint
+    refresh_script_b64      = base64encode(file("${path.root}/scripts/refresh-node.py"))
   }))
 
   identity {

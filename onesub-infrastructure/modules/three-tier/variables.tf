@@ -36,6 +36,10 @@ variable "domain_name" {
   type = string
 }
 
+variable "dynatrace_otlp_endpoint" {
+  type = string
+}
+
 variable "frontend_vm_size" {
   type = string
 }

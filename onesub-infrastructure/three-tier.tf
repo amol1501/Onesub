@@ -15,6 +15,7 @@ module "three_tier" {
   ssh_public_key             = var.ssh_public_key
   ssh_public_key_path        = var.ssh_public_key_path
   domain_name                = var.domain_name
+  dynatrace_otlp_endpoint    = var.dynatrace_otlp_endpoint
   frontend_vm_size           = var.frontend_vm_size
   backend_vm_size            = var.backend_vm_size
   postgres_admin_username    = var.postgres_admin_username

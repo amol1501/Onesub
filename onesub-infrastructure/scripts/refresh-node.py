@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,9 @@ from pathlib import Path
 IMDS_TOKEN_URL = "http://169.254.169.254/metadata/identity/oauth2/token"
 STORAGE_API_VERSION = "2023-11-03"
 KEY_VAULT_API_VERSION = "7.4"
+OTEL_JAVA_AGENT_VERSION = "2.34.0"
+OTEL_JAVA_AGENT_SHA256 = "da44154cea128257779c8a782b9651fd7c0c6aa177cd3810f9a867ac8509555d"
+OTEL_JAVA_AGENT_PATH = Path("/opt/otel/opentelemetry-javaagent.jar")
 
 
 def access_token(resource):
@@ -169,6 +173,48 @@ def systemd_environment_value(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
 
 
+def download_verified_file(url, destination, expected_sha256):
+    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".otel-javaagent-",
+            dir=destination.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            with urllib.request.urlopen(url, timeout=120) as response:
+                shutil.copyfileobj(response, temporary_file)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+
+        digest = hashlib.sha256(temporary_path.read_bytes()).hexdigest()
+        if digest != expected_sha256:
+            raise ValueError(
+                f"OpenTelemetry Java agent checksum mismatch for version "
+                f"{OTEL_JAVA_AGENT_VERSION}"
+            )
+
+        temporary_path.chmod(0o644)
+        temporary_path.replace(destination)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def ensure_otel_java_agent():
+    if OTEL_JAVA_AGENT_PATH.is_file():
+        digest = hashlib.sha256(OTEL_JAVA_AGENT_PATH.read_bytes()).hexdigest()
+        if digest == OTEL_JAVA_AGENT_SHA256:
+            return
+
+    url = (
+        "https://github.com/open-telemetry/opentelemetry-java-instrumentation/"
+        f"releases/download/v{OTEL_JAVA_AGENT_VERSION}/opentelemetry-javaagent.jar"
+    )
+    download_verified_file(url, OTEL_JAVA_AGENT_PATH, OTEL_JAVA_AGENT_SHA256)
+
+
 def deploy_backend(manifest, release):
     artifact = safe_blob_name(manifest["backend"])
     release_dir = Path("/opt/onesub/releases") / release
@@ -199,6 +245,14 @@ def deploy_backend(manifest, release):
     database_url = get_secret(vault_name, "db-url")
     database_username = get_secret(vault_name, "db-username")
     database_password = get_secret(vault_name, "db-password")
+    dynatrace_token = get_secret(vault_name, "dynatrace-platform-token").strip()
+    if not dynatrace_token or "\n" in dynatrace_token or "\r" in dynatrace_token:
+        raise ValueError("Key Vault secret dynatrace-platform-token is empty or invalid")
+    otel_endpoint = os.environ["ONESUB_OTEL_OTLP_ENDPOINT"]
+    if not otel_endpoint.startswith("https://"):
+        raise ValueError("ONESUB_OTEL_OTLP_ENDPOINT must use HTTPS")
+
+    ensure_otel_java_agent()
     env_values = {
         "SPRING_PROFILES_ACTIVE": "prod",
         "ONESUB_DB_URL": database_url,
@@ -207,7 +261,20 @@ def deploy_backend(manifest, release):
         "ONESUB_FLYWAY_ENABLED": "false",
         "ONESUB_SERVER_PORT": "8080",
         "ONESUB_EMAIL_PROVIDER": "log",
-        "JAVA_TOOL_OPTIONS": "-Xms128m -Xmx640m -XX:MaxMetaspaceSize=192m",
+        "JAVA_TOOL_OPTIONS": (
+            "-Xms128m -Xmx640m -XX:MaxMetaspaceSize=192m "
+            f"-javaagent:{OTEL_JAVA_AGENT_PATH}"
+        ),
+        "OTEL_SERVICE_NAME": "onesub-backend",
+        "OTEL_RESOURCE_ATTRIBUTES": (
+            f"service.namespace=onesub,service.version={release},"
+            "deployment.environment.name=azure"
+        ),
+        "OTEL_EXPORTER_OTLP_ENDPOINT": otel_endpoint,
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+        "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {dynatrace_token}",
+        "OTEL_TRACES_EXPORTER": "otlp",
+        "OTEL_METRICS_EXPORTER": "otlp",
     }
     env_content = "".join(
         f"{name}={systemd_environment_value(value)}\n"

@@ -76,6 +76,17 @@ variable "domain_name" {
   }
 }
 
+variable "dynatrace_otlp_endpoint" {
+  description = "Dynatrace SaaS OTLP base endpoint for backend telemetry."
+  type        = string
+  default     = "https://gtd34727.live.dynatrace.com/api/v2/otlp"
+
+  validation {
+    condition     = can(regex("^https://[a-z0-9-]+\\.live\\.dynatrace\\.com/api/v2/otlp$", var.dynatrace_otlp_endpoint))
+    error_message = "dynatrace_otlp_endpoint must be a Dynatrace SaaS OTLP HTTPS endpoint."
+  }
+}
+
 variable "postgres_admin_username" {
   description = "Administrator login for the new PostgreSQL Flexible Server."
   type        = string
