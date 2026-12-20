@@ -38,6 +38,11 @@ output "backend_key_vault_name" {
   value       = module.three_tier.backend_key_vault_name
 }
 
+output "observability_key_vault_name" {
+  description = "Key Vault containing only observability credentials."
+  value       = module.three_tier.observability_key_vault_name
+}
+
 output "domain_name" {
   description = "Domain configured for the frontend."
   value       = module.three_tier.domain_name

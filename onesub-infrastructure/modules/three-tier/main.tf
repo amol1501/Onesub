@@ -9,8 +9,9 @@ locals {
   storage_account_name = lower(
     replace("${var.name_prefix}${random_id.three_tier_suffix.hex}artifacts", "-", "")
   )
-  frontend_key_vault_name = "onesub-${random_id.three_tier_suffix.hex}-edge"
-  backend_key_vault_name  = "onesub-${random_id.three_tier_suffix.hex}-app"
+  frontend_key_vault_name      = "onesub-${random_id.three_tier_suffix.hex}-edge"
+  backend_key_vault_name       = "onesub-${random_id.three_tier_suffix.hex}-app"
+  observability_key_vault_name = "onesub-${random_id.three_tier_suffix.hex}-otel"
 }
 
 resource "azurerm_subnet" "frontend" {
@@ -303,6 +304,27 @@ resource "azurerm_key_vault" "backend" {
   tags = var.tags
 }
 
+resource "azurerm_key_vault" "observability" {
+  name                          = local.observability_key_vault_name
+  location                      = var.location
+  resource_group_name           = var.resource_group_name
+  tenant_id                     = data.azurerm_client_config.current.tenant_id
+  sku_name                      = "standard"
+  enable_rbac_authorization     = true
+  soft_delete_retention_days    = 7
+  purge_protection_enabled      = false
+  public_network_access_enabled = true
+
+  network_acls {
+    bypass                     = "AzureServices"
+    default_action             = "Deny"
+    ip_rules                   = [var.admin_cidr]
+    virtual_network_subnet_ids = [azurerm_subnet.frontend.id, azurerm_subnet.backend.id]
+  }
+
+  tags = var.tags
+}
+
 resource "azurerm_role_assignment" "jenkins_artifacts" {
   scope                = azurerm_storage_account.artifacts.id
   role_definition_name = "Storage Blob Data Contributor"
@@ -341,6 +363,18 @@ resource "azurerm_role_assignment" "jenkins_backend_secrets" {
 
 resource "azurerm_role_assignment" "backend_secrets" {
   scope                = azurerm_key_vault.backend.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_linux_virtual_machine_scale_set.backend.identity[0].principal_id
+}
+
+resource "azurerm_role_assignment" "frontend_observability_secrets" {
+  scope                = azurerm_key_vault.observability.id
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = azurerm_linux_virtual_machine_scale_set.frontend.identity[0].principal_id
+}
+
+resource "azurerm_role_assignment" "backend_observability_secrets" {
+  scope                = azurerm_key_vault.observability.id
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_linux_virtual_machine_scale_set.backend.identity[0].principal_id
 }

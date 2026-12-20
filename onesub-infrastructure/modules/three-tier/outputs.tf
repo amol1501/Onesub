@@ -26,6 +26,10 @@ output "backend_key_vault_name" {
   value = azurerm_key_vault.backend.name
 }
 
+output "observability_key_vault_name" {
+  value = azurerm_key_vault.observability.name
+}
+
 output "domain_name" {
   value = var.domain_name
 }
