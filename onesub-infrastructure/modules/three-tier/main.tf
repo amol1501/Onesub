@@ -4,14 +4,73 @@ resource "random_id" "three_tier_suffix" {
   byte_length = 3
 }
 
+moved {
+  from = azurerm_storage_account.artifacts
+  to   = azurerm_storage_account.artifacts[0]
+}
+
+moved {
+  from = azurerm_storage_container.artifacts
+  to   = azurerm_storage_container.artifacts[0]
+}
+
+moved {
+  from = azurerm_key_vault.frontend
+  to   = azurerm_key_vault.frontend[0]
+}
+
+moved {
+  from = azurerm_key_vault.observability
+  to   = azurerm_key_vault.observability[0]
+}
+
+moved {
+  from = azurerm_role_assignment.jenkins_artifacts
+  to   = azurerm_role_assignment.jenkins_artifacts[0]
+}
+
+moved {
+  from = azurerm_role_assignment.jenkins_frontend_secrets
+  to   = azurerm_role_assignment.jenkins_frontend_secrets[0]
+}
+
+moved {
+  from = azurerm_role_assignment.frontend_observability_secrets
+  to   = azurerm_role_assignment.frontend_observability_secrets[0]
+}
+
+data "azurerm_storage_account" "shared_artifacts" {
+  count = var.artifact_storage_account_name == null ? 0 : 1
+
+  name                = var.artifact_storage_account_name
+  resource_group_name = var.artifact_storage_resource_group_name
+}
+
+data "azurerm_key_vault" "shared" {
+  count = var.shared_key_vault_name == null ? 0 : 1
+
+  name                = var.shared_key_vault_name
+  resource_group_name = var.shared_key_vault_resource_group_name
+}
+
 locals {
   schedule_days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
   storage_account_name = lower(
     replace("${var.name_prefix}${random_id.three_tier_suffix.hex}artifacts", "-", "")
   )
-  frontend_key_vault_name      = "onesub-${random_id.three_tier_suffix.hex}-edge"
-  backend_key_vault_name       = "onesub-${random_id.three_tier_suffix.hex}-app"
-  observability_key_vault_name = "onesub-${random_id.three_tier_suffix.hex}-otel"
+  uses_shared_artifacts = var.artifact_storage_account_name != null
+  uses_shared_key_vault = var.shared_key_vault_name != null
+
+  artifact_storage_account_name = local.uses_shared_artifacts ? data.azurerm_storage_account.shared_artifacts[0].name : azurerm_storage_account.artifacts[0].name
+  artifact_storage_account_id   = local.uses_shared_artifacts ? data.azurerm_storage_account.shared_artifacts[0].id : azurerm_storage_account.artifacts[0].id
+  artifact_container_name       = var.artifact_container_name
+
+  frontend_key_vault_name      = local.uses_shared_key_vault ? var.shared_key_vault_name : "${var.key_vault_name_prefix}-${random_id.three_tier_suffix.hex}-edge"
+  frontend_key_vault_id        = local.uses_shared_key_vault ? data.azurerm_key_vault.shared[0].id : azurerm_key_vault.frontend[0].id
+  backend_key_vault_name       = "${var.key_vault_name_prefix}-${random_id.three_tier_suffix.hex}-app"
+  dynatrace_key_vault_name     = local.uses_shared_key_vault ? var.shared_key_vault_name : local.backend_key_vault_name
+  observability_key_vault_name = local.uses_shared_key_vault ? var.shared_key_vault_name : "${var.key_vault_name_prefix}-${random_id.three_tier_suffix.hex}-otel"
+  observability_key_vault_id   = local.uses_shared_key_vault ? data.azurerm_key_vault.shared[0].id : azurerm_key_vault.observability[0].id
 }
 
 resource "azurerm_subnet" "frontend" {
@@ -234,6 +293,8 @@ resource "azurerm_lb_outbound_rule" "egress" {
 }
 
 resource "azurerm_storage_account" "artifacts" {
+  count = local.uses_shared_artifacts ? 0 : 1
+
   name                            = local.storage_account_name
   resource_group_name             = var.resource_group_name
   location                        = var.location
@@ -255,14 +316,16 @@ resource "azurerm_storage_account" "artifacts" {
 }
 
 resource "azurerm_storage_container" "artifacts" {
-  name                  = "onesub-artifacts"
-  storage_account_name  = azurerm_storage_account.artifacts.name
+  count                 = local.uses_shared_artifacts ? 0 : 1
+  name                  = local.artifact_container_name
+  storage_account_name  = local.artifact_storage_account_name
   container_access_type = "private"
 
   depends_on = [azurerm_role_assignment.jenkins_artifacts]
 }
 
 resource "azurerm_key_vault" "frontend" {
+  count                         = local.uses_shared_key_vault ? 0 : 1
   name                          = local.frontend_key_vault_name
   location                      = var.location
   resource_group_name           = var.resource_group_name
@@ -305,6 +368,7 @@ resource "azurerm_key_vault" "backend" {
 }
 
 resource "azurerm_key_vault" "observability" {
+  count                         = local.uses_shared_key_vault ? 0 : 1
   name                          = local.observability_key_vault_name
   location                      = var.location
   resource_group_name           = var.resource_group_name
@@ -326,32 +390,34 @@ resource "azurerm_key_vault" "observability" {
 }
 
 resource "azurerm_role_assignment" "jenkins_artifacts" {
-  scope                = azurerm_storage_account.artifacts.id
+  count                = local.uses_shared_artifacts ? 0 : 1
+  scope                = local.artifact_storage_account_id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
 resource "azurerm_role_assignment" "frontend_artifacts" {
-  scope                = azurerm_storage_account.artifacts.id
+  scope                = local.artifact_storage_account_id
   role_definition_name = "Storage Blob Data Reader"
   principal_id         = azurerm_linux_virtual_machine_scale_set.frontend.identity[0].principal_id
 }
 
 resource "azurerm_role_assignment" "backend_artifacts" {
-  scope                = azurerm_storage_account.artifacts.id
+  scope                = local.artifact_storage_account_id
   role_definition_name = "Storage Blob Data Reader"
   principal_id         = azurerm_linux_virtual_machine_scale_set.backend.identity[0].principal_id
 }
 
 resource "azurerm_role_assignment" "jenkins_frontend_secrets" {
-  scope                = azurerm_key_vault.frontend.id
+  count                = local.uses_shared_key_vault ? 0 : 1
+  scope                = local.frontend_key_vault_id
   role_definition_name = "Key Vault Secrets Officer"
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
 resource "azurerm_role_assignment" "frontend_secrets" {
-  scope                = azurerm_key_vault.frontend.id
-  role_definition_name = "Key Vault Secrets Officer"
+  scope                = local.frontend_key_vault_id
+  role_definition_name = local.uses_shared_key_vault ? "Key Vault Secrets User" : "Key Vault Secrets Officer"
   principal_id         = azurerm_linux_virtual_machine_scale_set.frontend.identity[0].principal_id
 }
 
@@ -368,13 +434,14 @@ resource "azurerm_role_assignment" "backend_secrets" {
 }
 
 resource "azurerm_role_assignment" "frontend_observability_secrets" {
-  scope                = azurerm_key_vault.observability.id
+  count                = local.uses_shared_key_vault ? 0 : 1
+  scope                = local.observability_key_vault_id
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_linux_virtual_machine_scale_set.frontend.identity[0].principal_id
 }
 
 resource "azurerm_role_assignment" "backend_observability_secrets" {
-  scope                = azurerm_key_vault.observability.id
+  scope                = local.observability_key_vault_id
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_linux_virtual_machine_scale_set.backend.identity[0].principal_id
 }
@@ -427,13 +494,13 @@ resource "azurerm_linux_virtual_machine_scale_set" "frontend" {
   disable_password_authentication = true
   upgrade_mode                    = "Manual"
   overprovision                   = false
-  custom_data = base64encode(templatefile("${path.root}/frontend-cloud-init.yaml.tftpl", {
+  custom_data = base64encode(templatefile("${path.module}/../../frontend-cloud-init.yaml.tftpl", {
     domain_name          = var.domain_name
-    storage_account_name = azurerm_storage_account.artifacts.name
-    storage_container    = azurerm_storage_container.artifacts.name
-    frontend_vault_name  = azurerm_key_vault.frontend.name
+    storage_account_name = local.artifact_storage_account_name
+    storage_container    = local.artifact_container_name
+    frontend_vault_name  = local.frontend_key_vault_name
     backend_private_ip   = "10.40.3.4"
-    refresh_script_b64   = base64encode(file("${path.root}/scripts/refresh-node.py"))
+    refresh_script_b64   = base64encode(file("${path.module}/../../scripts/refresh-node.py"))
   }))
 
   identity {
@@ -490,13 +557,14 @@ resource "azurerm_linux_virtual_machine_scale_set" "backend" {
   disable_password_authentication = true
   upgrade_mode                    = "Manual"
   overprovision                   = false
-  custom_data = base64encode(templatefile("${path.root}/backend-cloud-init.yaml.tftpl", {
-    storage_account_name    = azurerm_storage_account.artifacts.name
-    storage_container       = azurerm_storage_container.artifacts.name
-    backend_vault_name      = azurerm_key_vault.backend.name
-    postgres_fqdn           = azurerm_postgresql_flexible_server.onesub.fqdn
-    dynatrace_otlp_endpoint = var.dynatrace_otlp_endpoint
-    refresh_script_b64      = base64encode(file("${path.root}/scripts/refresh-node.py"))
+  custom_data = base64encode(templatefile("${path.module}/../../backend-cloud-init.yaml.tftpl", {
+    storage_account_name     = local.artifact_storage_account_name
+    storage_container        = local.artifact_container_name
+    backend_vault_name       = azurerm_key_vault.backend.name
+    dynatrace_key_vault_name = local.dynatrace_key_vault_name
+    postgres_fqdn            = azurerm_postgresql_flexible_server.onesub.fqdn
+    dynatrace_otlp_endpoint  = var.dynatrace_otlp_endpoint
+    refresh_script_b64       = base64encode(file("${path.module}/../../scripts/refresh-node.py"))
   }))
 
   identity {

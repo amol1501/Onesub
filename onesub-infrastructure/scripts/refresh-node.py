@@ -51,6 +51,17 @@ def get_secret(vault_name, secret_name):
     return json.loads(read_url(url, token))["value"]
 
 
+def get_dynatrace_token(database_vault_name):
+    observability_vault_name = os.environ.get(
+        "ONESUB_OTEL_KEY_VAULT",
+        database_vault_name,
+    )
+    token = get_secret(observability_vault_name, "dynatrace-platform-token").strip()
+    if not token or "\n" in token or "\r" in token:
+        raise ValueError("Key Vault secret dynatrace-platform-token is empty or invalid")
+    return token
+
+
 def get_blob(account_name, container_name, blob_name):
     token = access_token("https://storage.azure.com/")
     encoded_blob = urllib.parse.quote(blob_name, safe="/")
@@ -245,9 +256,7 @@ def deploy_backend(manifest, release):
     database_url = get_secret(vault_name, "db-url")
     database_username = get_secret(vault_name, "db-username")
     database_password = get_secret(vault_name, "db-password")
-    dynatrace_token = get_secret(vault_name, "dynatrace-platform-token").strip()
-    if not dynatrace_token or "\n" in dynatrace_token or "\r" in dynatrace_token:
-        raise ValueError("Key Vault secret dynatrace-platform-token is empty or invalid")
+    dynatrace_token = get_dynatrace_token(vault_name)
     otel_endpoint = os.environ["ONESUB_OTEL_OTLP_ENDPOINT"]
     if not otel_endpoint.startswith("https://"):
         raise ValueError("ONESUB_OTEL_OTLP_ENDPOINT must use HTTPS")

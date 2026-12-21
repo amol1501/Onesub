@@ -1,0 +1,767 @@
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        timeout(time: 240, unit: 'MINUTES')
+    }
+
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['UP', 'DOWN'],
+            description: 'UP creates the transient learning stack; DOWN deletes it and its database data while retaining shared storage and Key Vault.'
+        )
+        string(
+            name: 'ONESUB_ARTIFACT_VERSION',
+            defaultValue: '',
+            description: 'Required for UP: exact backend artifact version published by the OneSub CI job.'
+        )
+        string(
+            name: 'DYNATRACE_SOURCE_KEY_VAULT',
+            defaultValue: 'onesub-e87494-app',
+            description: 'Source Key Vault used only to seed the persistent learning vault when the token is missing.'
+        )
+    }
+
+    environment {
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+        ONESUB_CHECKOUT_ROOT = '.'
+        JAVA_HOME = '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home'
+        PATH = '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Validate request') {
+            steps {
+                script {
+                    if (params.ACTION == 'UP') {
+                        def artifactVersion = (params.ONESUB_ARTIFACT_VERSION ?: '').trim()
+                        if (!(artifactVersion ==~ /[A-Za-z0-9][A-Za-z0-9._-]{0,63}/)) {
+                            error('For UP, enter the exact artifact version printed by the OneSub CI job.')
+                        }
+                        env.ONESUB_ARTIFACT_VERSION = artifactVersion
+                        env.ONESUB_RELEASE = artifactVersion
+                        env.ONESUB_BACKEND_JAR =
+                            "${env.WORKSPACE}/${env.ONESUB_CHECKOUT_ROOT}/onesub-backend/target/deploy-artifact/onesub-backend-${artifactVersion}.jar"
+                    } else if (params.ACTION == 'DOWN') {
+                        if (!fileExists("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient/terraform.tfstate")) {
+                            error('Transient Terraform state is missing. Refusing DOWN because the learning resources cannot be identified safely.')
+                        }
+                        if (!fileExists("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared/terraform.tfstate")) {
+                            error('Shared Terraform state is missing. Refusing DOWN because transient network access cannot be cleaned up safely.')
+                        }
+                    } else {
+                        error('ACTION must be UP or DOWN.')
+                    }
+
+                    if (params.ACTION == 'UP' && !(params.DYNATRACE_SOURCE_KEY_VAULT ==~ /[A-Za-z0-9-]{3,24}/)) {
+                        error('DYNATRACE_SOURCE_KEY_VAULT must be a valid Azure Key Vault name.')
+                    }
+                }
+            }
+        }
+
+        stage('Download backend artifact') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(
+                        credentialsId: 'onesub-azure-artifacts-read-pat',
+                        variable: 'AZURE_ARTIFACTS_PAT'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        settings_file="$(mktemp "${TMPDIR:-/tmp}/onesub-maven-settings.XXXXXX")"
+                        trap 'rm -f "$settings_file"' EXIT
+                        python3 "$ONESUB_CHECKOUT_ROOT/onesub-backend/scripts/create-azure-artifacts-settings.py" "$settings_file"
+                        mkdir -p "$(dirname "$ONESUB_BACKEND_JAR")"
+                        rm -f "$ONESUB_BACKEND_JAR"
+                        cd "$ONESUB_CHECKOUT_ROOT/onesub-backend"
+                        ./mvnw -B -s "$settings_file" \
+                            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+                            -Dartifact="com.onesub:onesub-backend:${ONESUB_ARTIFACT_VERSION}:jar" \
+                            -DoutputDirectory="$(dirname "$ONESUB_BACKEND_JAR")"
+                        test -s "$ONESUB_BACKEND_JAR"
+                    '''
+                }
+            }
+        }
+
+        stage('Build and test frontend') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    node --version
+                    npm --version
+                    cd "$ONESUB_CHECKOUT_ROOT/onesub-frontend"
+                    npm ci
+                    npm run test
+                    npm run build
+                '''
+            }
+        }
+
+        stage('Validate learning Terraform') {
+            steps {
+                sh '''
+                    set -eu
+                    command -v terraform
+                    command -v az
+                    command -v tar
+                    command -v curl
+                '''
+                dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared") {
+                    sh 'terraform fmt -check'
+                    sh 'terraform init -input=false'
+                    sh 'terraform validate'
+                }
+                dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient") {
+                    sh 'terraform fmt -check'
+                    sh 'terraform init -input=false'
+                    sh 'terraform validate'
+                }
+            }
+        }
+
+        stage('Read existing transient subnet IDs') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                script {
+                    def subnetIds = []
+                    if (fileExists("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient/terraform.tfstate")) {
+                        subnetIds = [
+                            sh(
+                                script: "terraform -chdir=${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient output -raw frontend_subnet_id",
+                                returnStdout: true
+                            ).trim(),
+                            sh(
+                                script: "terraform -chdir=${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient output -raw backend_subnet_id",
+                                returnStdout: true
+                            ).trim()
+                        ]
+                    }
+                    env.ONESUB_ALLOWED_SUBNET_IDS_JSON = subnetIds.isEmpty()
+                        ? '[]'
+                        : "[\"${subnetIds[0]}\",\"${subnetIds[1]}\"]"
+                }
+            }
+        }
+
+        stage('Plan persistent learning resources') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr')
+                ]) {
+                    dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared") {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            export TF_VAR_allowed_subnet_ids="$ONESUB_ALLOWED_SUBNET_IDS_JSON"
+                            terraform plan -input=false -out=shared-up.tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Approve persistent learning resources') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                input(
+                    message: 'Review the persistent shared-resource plan. These storage and Key Vault resources remain after DOWN.',
+                    ok: 'Apply shared plan'
+                )
+            }
+        }
+
+        stage('Apply persistent learning resources') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr')
+                ]) {
+                    dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared") {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            export TF_VAR_allowed_subnet_ids="$ONESUB_ALLOWED_SUBNET_IDS_JSON"
+                            terraform apply -input=false -auto-approve shared-up.tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Read persistent learning outputs') {
+            steps {
+                script {
+                    def output = { name ->
+                        sh(
+                            script: "terraform -chdir=${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared output -raw ${name}",
+                            returnStdout: true
+                        ).trim()
+                    }
+                    env.ONESUB_SHARED_RESOURCE_GROUP = output('resource_group_name')
+                    env.ONESUB_STORAGE_ACCOUNT = output('artifact_storage_account_name')
+                    env.ONESUB_STORAGE_CONTAINER = output('artifact_container_name')
+                    env.ONESUB_SHARED_KEY_VAULT = output('shared_key_vault_name')
+                }
+            }
+        }
+
+        stage('Ensure persistent Dynatrace token') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        umask 077
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        token_file="$(mktemp "${TMPDIR:-/tmp}/onesub-dynatrace-token.XXXXXX")"
+                        trap 'rm -f "$token_file"' EXIT
+                        if az keyvault secret show \
+                            --vault-name "$ONESUB_SHARED_KEY_VAULT" \
+                            --name dynatrace-platform-token \
+                            --query value \
+                            --only-show-errors \
+                            --output tsv > "$token_file"
+                        then
+                            python3 -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); path.write_bytes(path.read_bytes().rstrip(b"\r\n"))' "$token_file"
+                            if [ -s "$token_file" ]; then
+                                echo "Dynatrace token already exists in the persistent learning Key Vault; keeping its current version."
+                                exit 0
+                            fi
+                        fi
+
+                        attempt=1
+                        while ! az keyvault secret show \
+                            --vault-name "$DYNATRACE_SOURCE_KEY_VAULT" \
+                            --name dynatrace-platform-token \
+                            --query value \
+                            --only-show-errors \
+                            --output tsv > "$token_file"
+                        do
+                            if [ "$attempt" -ge 12 ]; then
+                                echo "Could not read dynatrace-platform-token from the configured source Key Vault." >&2
+                                exit 1
+                            fi
+                            attempt=$((attempt + 1))
+                            sleep 10
+                        done
+                        python3 -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); path.write_bytes(path.read_bytes().rstrip(b"\r\n"))' "$token_file"
+                        if [ ! -s "$token_file" ]; then
+                            echo "The source Key Vault returned an empty Dynatrace token." >&2
+                            exit 1
+                        fi
+                        attempt=1
+                        while ! az keyvault secret set \
+                            --vault-name "$ONESUB_SHARED_KEY_VAULT" \
+                            --name dynatrace-platform-token \
+                            --file "$token_file" \
+                            --only-show-errors \
+                            --output none
+                        do
+                            if [ "$attempt" -ge 12 ]; then
+                                echo "Could not seed dynatrace-platform-token into the persistent learning Key Vault." >&2
+                                exit 1
+                            fi
+                            attempt=$((attempt + 1))
+                            sleep 10
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Check persistent TLS bundle before provisioning') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        az keyvault secret show \
+                            --vault-name "$ONESUB_SHARED_KEY_VAULT" \
+                            --name onesub-tls-bundle \
+                            --query id \
+                            --only-show-errors \
+                            --output none
+                    '''
+                }
+            }
+        }
+
+        stage('Remove transient subnet access before DOWN') {
+            when {
+                expression { params.ACTION == 'DOWN' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr')
+                ]) {
+                    dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared") {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            export TF_VAR_allowed_subnet_ids='[]'
+                            terraform plan -input=false -out=shared-down-network.tfplan
+                            terraform apply -input=false -auto-approve shared-down-network.tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Plan transient learning environment') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr'),
+                    string(credentialsId: 'onesub-ssh-public-key', variable: 'TF_VAR_ssh_public_key'),
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'ONESUB_POSTGRES_ADMIN_PASSWORD')
+                ]) {
+                    dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient") {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            export TF_VAR_postgres_admin_password="$ONESUB_POSTGRES_ADMIN_PASSWORD"
+                            export TF_VAR_shared_resource_group_name="$ONESUB_SHARED_RESOURCE_GROUP"
+                            export TF_VAR_shared_artifact_storage_account_name="$ONESUB_STORAGE_ACCOUNT"
+                            export TF_VAR_shared_artifact_container_name="$ONESUB_STORAGE_CONTAINER"
+                            export TF_VAR_shared_key_vault_name="$ONESUB_SHARED_KEY_VAULT"
+                            if [ "$ACTION" = "DOWN" ]; then
+                                terraform plan -destroy -input=false -out=transient-down.tfplan
+                            else
+                                terraform plan -input=false -out=transient-up.tfplan
+                            fi
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Approve transient learning environment change') {
+            steps {
+                script {
+                    def message = params.ACTION == 'DOWN'
+                        ? 'Approve destroying the transient learning stack, PostgreSQL, and all learning database data? Persistent artifact storage and the learning Key Vault will remain.'
+                        : 'Review the transient Terraform plan in the console output. Approve provisioning the learning VNet, VMSS, load balancers, PostgreSQL, and backend Key Vault?'
+                    def button = params.ACTION == 'DOWN' ? 'Destroy transient stack' : 'Apply transient plan'
+                    input(message: message, ok: button)
+                }
+            }
+        }
+
+        stage('Apply transient learning environment change') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr'),
+                    string(credentialsId: 'onesub-ssh-public-key', variable: 'TF_VAR_ssh_public_key'),
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'ONESUB_POSTGRES_ADMIN_PASSWORD')
+                ]) {
+                    dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient") {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            export TF_VAR_postgres_admin_password="$ONESUB_POSTGRES_ADMIN_PASSWORD"
+                            export TF_VAR_shared_resource_group_name="$ONESUB_SHARED_RESOURCE_GROUP"
+                            export TF_VAR_shared_artifact_storage_account_name="$ONESUB_STORAGE_ACCOUNT"
+                            export TF_VAR_shared_artifact_container_name="$ONESUB_STORAGE_CONTAINER"
+                            export TF_VAR_shared_key_vault_name="$ONESUB_SHARED_KEY_VAULT"
+                            if [ "$ACTION" = "DOWN" ]; then
+                                terraform apply -input=false -auto-approve transient-down.tfplan
+                                rm -f terraform.tfstate.backup
+                            else
+                                terraform apply -input=false -auto-approve transient-up.tfplan
+                            fi
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Read transient learning outputs') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                script {
+                    def output = { name ->
+                        sh(
+                            script: "terraform -chdir=${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/transient output -raw ${name}",
+                            returnStdout: true
+                        ).trim()
+                    }
+                    env.ONESUB_RESOURCE_GROUP = output('resource_group_name')
+                    env.ONESUB_FRONTEND_IP = output('frontend_public_ip')
+                    env.ONESUB_FRONTEND_VMSS = output('frontend_vmss_name')
+                    env.ONESUB_BACKEND_VMSS = output('backend_vmss_name')
+                    env.ONESUB_FRONTEND_KEY_VAULT = output('frontend_key_vault_name')
+                    env.ONESUB_BACKEND_KEY_VAULT = output('backend_key_vault_name')
+                    env.ONESUB_DOMAIN = output('domain_name')
+                    env.ONESUB_POSTGRES_FQDN = output('postgres_fqdn')
+                    env.ONESUB_DATABASE_NAME = output('postgres_database_name')
+                    env.ONESUB_DB_USERNAME = output('postgres_admin_username')
+                    env.ONESUB_DB_URL =
+                        "jdbc:postgresql://${env.ONESUB_POSTGRES_FQDN}:5432/${env.ONESUB_DATABASE_NAME}?sslmode=require"
+                    def frontendSubnetId = output('frontend_subnet_id')
+                    def backendSubnetId = output('backend_subnet_id')
+                    env.ONESUB_ALLOWED_SUBNET_IDS_JSON =
+                        "[\"${frontendSubnetId}\",\"${backendSubnetId}\"]"
+                }
+            }
+        }
+
+        stage('Allow transient subnets to use persistent resources') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr')
+                ]) {
+                    dir("${env.ONESUB_CHECKOUT_ROOT}/onesub-infrastructure/learning/shared") {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            export TF_VAR_allowed_subnet_ids="$ONESUB_ALLOWED_SUBNET_IDS_JSON"
+                            terraform plan -input=false -out=shared-network-up.tfplan
+                            terraform apply -input=false -auto-approve shared-network-up.tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Start learning application instances') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        az vmss scale \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_FRONTEND_VMSS" \
+                            --new-capacity 1 \
+                            --only-show-errors \
+                            --output none
+                        az vmss scale \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_BACKEND_VMSS" \
+                            --new-capacity 1 \
+                            --only-show-errors \
+                            --output none
+                    '''
+                }
+            }
+        }
+
+        stage('Publish transient database secrets') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'ONESUB_DB_PASSWORD')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        umask 077
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        export ONESUB_DB_URL
+                        export ONESUB_DB_USERNAME
+                        export ONESUB_BACKEND_KEY_VAULT
+                        bash "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/scripts/publish-runtime-secrets.sh"
+                    '''
+                }
+            }
+        }
+
+        stage('Run Flyway migrations') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'ONESUB_DB_PASSWORD'),
+                    string(
+                        credentialsId: 'onesub-azure-artifacts-read-pat',
+                        variable: 'AZURE_ARTIFACTS_PAT'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        settings_file="$(mktemp "${TMPDIR:-/tmp}/onesub-maven-settings.XXXXXX")"
+                        trap 'rm -f "$settings_file"' EXIT
+                        python3 "$ONESUB_CHECKOUT_ROOT/onesub-backend/scripts/create-azure-artifacts-settings.py" "$settings_file"
+                        export ONESUB_FLYWAY_URL="$ONESUB_DB_URL"
+                        attempt=1
+                        while ! (cd "$ONESUB_CHECKOUT_ROOT/onesub-backend" && ./mvnw -B -s "$settings_file" flyway:migrate); do
+                            if [ "$attempt" -ge 6 ]; then
+                                echo "Flyway migration failed after six attempts." >&2
+                                exit 1
+                            fi
+                            attempt=$((attempt + 1))
+                            sleep 15
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Update DNS and validate persistent TLS') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                input(
+                    message: "Update the A record for ${env.ONESUB_DOMAIN} to ${env.ONESUB_FRONTEND_IP}. Reuse the TLS bundle in the persistent learning Key Vault ${env.ONESUB_FRONTEND_KEY_VAULT}; upload or renew it only if this is the first run or the certificate is expiring.",
+                    ok: 'DNS updated'
+                )
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        secret_file="$(mktemp "${TMPDIR:-/tmp}/onesub-tls-secret.XXXXXX")"
+                        trap 'rm -f "$secret_file"' EXIT
+                        az keyvault secret show \
+                            --vault-name "$ONESUB_FRONTEND_KEY_VAULT" \
+                            --name onesub-tls-bundle \
+                            --query value \
+                            --only-show-errors \
+                            --output tsv > "$secret_file"
+                        python3 "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/scripts/validate-manual-tls-bundle.py" \
+                            "$secret_file" "$ONESUB_DOMAIN"
+                    '''
+                }
+            }
+        }
+
+        stage('Publish application artifacts') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        export ONESUB_STORAGE_ACCOUNT
+                        export ONESUB_STORAGE_CONTAINER
+                        export ONESUB_RELEASE
+                        export ONESUB_BACKEND_JAR
+                        bash "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/scripts/publish-artifacts.sh"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy and verify learning environment') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        for vmss in "$ONESUB_FRONTEND_VMSS" "$ONESUB_BACKEND_VMSS"; do
+                            if [ "$vmss" = "$ONESUB_FRONTEND_VMSS" ]; then
+                                service_name="frontend"
+                            else
+                                service_name="backend"
+                            fi
+                            instance_ids=$(az vmss list-instances \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$vmss" \
+                                --query '[].instanceId' \
+                                --output tsv)
+                            if [ -z "$instance_ids" ]; then
+                                echo "No $service_name instances are running. Check the VMSS schedule and quota." >&2
+                                exit 1
+                            fi
+                            while IFS= read -r instance_id; do
+                                [ -n "$instance_id" ] || continue
+                                az vmss run-command invoke \
+                                    --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                    --name "$vmss" \
+                                    --instance-id "$instance_id" \
+                                    --command-id RunShellScript \
+                                    --scripts 'cloud-init status --wait >/dev/null && systemctl start onesub-refresh.service' \
+                                    --only-show-errors \
+                                    --output none
+                            done <<EOF
+$instance_ids
+EOF
+                        done
+
+                        curl --fail --show-error --retry 12 --retry-delay 10 --retry-all-errors \
+                            --resolve "$ONESUB_DOMAIN:443:$ONESUB_FRONTEND_IP" \
+                            "https://$ONESUB_DOMAIN/api/v1/auth/csrf"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh '''
+                rm -f \
+                    "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/learning/shared/shared-up.tfplan" \
+                    "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/learning/shared/shared-down-network.tfplan" \
+                    "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/learning/shared/shared-network-up.tfplan" \
+                    "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/learning/transient/transient-up.tfplan" \
+                    "$ONESUB_CHECKOUT_ROOT/onesub-infrastructure/learning/transient/transient-down.tfplan"
+            '''
+        }
+        success {
+            script {
+                if (params.ACTION == 'DOWN') {
+                    echo 'Transient learning resources and database data were destroyed. Persistent storage and Key Vault remain. Remove the learn.onesub.in A record.'
+                }
+            }
+        }
+    }
+}

@@ -53,5 +53,40 @@ class DownloadVerifiedFileTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
 
+class DynatraceTokenVaultTests(unittest.TestCase):
+    def test_reads_token_from_shared_observability_vault(self):
+        with patch.dict(
+            refresh_node.os.environ,
+            {"ONESUB_OTEL_KEY_VAULT": "onesub-learning-shared"},
+        ):
+            with patch.object(
+                refresh_node,
+                "get_secret",
+                return_value="token-value",
+            ) as get_secret:
+                token = refresh_node.get_dynatrace_token("onesub-learning-backend")
+
+        self.assertEqual(token, "token-value")
+        get_secret.assert_called_once_with(
+            "onesub-learning-shared",
+            "dynatrace-platform-token",
+        )
+
+    def test_uses_database_vault_when_no_separate_otel_vault_is_configured(self):
+        with patch.dict(refresh_node.os.environ, {}, clear=True):
+            with patch.object(
+                refresh_node,
+                "get_secret",
+                return_value="token-value",
+            ) as get_secret:
+                token = refresh_node.get_dynatrace_token("onesub-backend")
+
+        self.assertEqual(token, "token-value")
+        get_secret.assert_called_once_with(
+            "onesub-backend",
+            "dynatrace-platform-token",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

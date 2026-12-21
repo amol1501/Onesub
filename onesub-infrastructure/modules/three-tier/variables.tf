@@ -18,6 +18,40 @@ variable "name_prefix" {
   type = string
 }
 
+variable "key_vault_name_prefix" {
+  type    = string
+  default = "onesub"
+}
+
+variable "artifact_storage_account_name" {
+  type     = string
+  default  = null
+  nullable = true
+}
+
+variable "artifact_storage_resource_group_name" {
+  type     = string
+  default  = null
+  nullable = true
+}
+
+variable "artifact_container_name" {
+  type    = string
+  default = "onesub-artifacts"
+}
+
+variable "shared_key_vault_name" {
+  type     = string
+  default  = null
+  nullable = true
+}
+
+variable "shared_key_vault_resource_group_name" {
+  type     = string
+  default  = null
+  nullable = true
+}
+
 variable "admin_cidr" {
   type = string
 }

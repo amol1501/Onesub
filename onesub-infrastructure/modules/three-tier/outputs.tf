@@ -15,11 +15,11 @@ output "postgres_database_name" {
 }
 
 output "artifact_storage_account_name" {
-  value = azurerm_storage_account.artifacts.name
+  value = local.artifact_storage_account_name
 }
 
 output "frontend_key_vault_name" {
-  value = azurerm_key_vault.frontend.name
+  value = local.frontend_key_vault_name
 }
 
 output "backend_key_vault_name" {
@@ -27,7 +27,7 @@ output "backend_key_vault_name" {
 }
 
 output "observability_key_vault_name" {
-  value = azurerm_key_vault.observability.name
+  value = local.observability_key_vault_name
 }
 
 output "domain_name" {
@@ -44,4 +44,12 @@ output "frontend_vmss_name" {
 
 output "backend_vmss_name" {
   value = azurerm_linux_virtual_machine_scale_set.backend.name
+}
+
+output "frontend_subnet_id" {
+  value = azurerm_subnet.frontend.id
+}
+
+output "backend_subnet_id" {
+  value = azurerm_subnet.backend.id
 }

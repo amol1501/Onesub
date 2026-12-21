@@ -2,5 +2,6 @@
 *.tfstate
 *.tfstate.*
 *.tfplan
+.terraform.tfstate.lock.info
 terraform.tfvars
 crash.log
