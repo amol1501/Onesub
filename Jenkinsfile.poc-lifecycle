@@ -1,0 +1,574 @@
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        timeout(time: 240, unit: 'MINUTES')
+    }
+
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['UP', 'DOWN'],
+            description: 'UP starts the existing POC resources; DOWN stops compute and PostgreSQL while retaining vaults, storage, state, and data.'
+        )
+        string(
+            name: 'ONESUB_ARTIFACT_VERSION',
+            defaultValue: '',
+            description: 'Required for UP: exact backend artifact version published by the OneSub CI job.'
+        )
+    }
+
+    environment {
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+        JAVA_HOME = '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home'
+        PATH = '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Validate request') {
+            steps {
+                script {
+                    if (params.ACTION == 'UP') {
+                        def artifactVersion = (params.ONESUB_ARTIFACT_VERSION ?: '').trim()
+                        if (!(artifactVersion ==~ /[A-Za-z0-9][A-Za-z0-9._-]{0,63}/)) {
+                            error('For UP, enter the exact artifact version printed by the OneSub CI job.')
+                        }
+                        env.ONESUB_ARTIFACT_VERSION = artifactVersion
+                        env.ONESUB_RELEASE = artifactVersion
+                        env.ONESUB_BACKEND_JAR =
+                            "${env.WORKSPACE}/onesub-backend/target/deploy-artifact/onesub-backend-${artifactVersion}.jar"
+                    } else if (params.ACTION != 'DOWN') {
+                        error('ACTION must be UP or DOWN.')
+                    }
+                }
+            }
+        }
+
+        stage('Validate POC state') {
+            steps {
+                script {
+                    if (!fileExists('onesub-infrastructure/terraform.tfstate')) {
+                        error('The persistent POC Terraform state is missing. Refusing to change resources without the original state.')
+                    }
+                }
+            }
+        }
+
+        stage('Validate Terraform') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    command -v terraform
+                    command -v az
+                    command -v tar
+                    command -v curl
+                '''
+                dir('onesub-infrastructure') {
+                    sh 'terraform fmt -check'
+                    sh 'terraform init -input=false'
+                    sh 'terraform validate'
+                }
+            }
+        }
+
+        stage('Read existing POC outputs') {
+            steps {
+                script {
+                    def output = { name ->
+                        sh(
+                            script: "terraform -chdir=onesub-infrastructure output -raw ${name}",
+                            returnStdout: true
+                        ).trim()
+                    }
+                    def postgresFqdn = output('postgres_fqdn')
+                    env.ONESUB_RESOURCE_GROUP = output('resource_group_name')
+                    env.ONESUB_FRONTEND_IP = output('frontend_public_ip')
+                    env.ONESUB_FRONTEND_VMSS = output('frontend_vmss_name')
+                    env.ONESUB_BACKEND_VMSS = output('backend_vmss_name')
+                    env.ONESUB_FRONTEND_KEY_VAULT = output('frontend_key_vault_name')
+                    env.ONESUB_BACKEND_KEY_VAULT = output('backend_key_vault_name')
+                    env.ONESUB_OBSERVABILITY_KEY_VAULT = output('observability_key_vault_name')
+                    env.ONESUB_STORAGE_ACCOUNT = output('artifact_storage_account_name')
+                    env.ONESUB_POSTGRES_FQDN = postgresFqdn
+                    env.ONESUB_POSTGRES_SERVER = postgresFqdn.split('\\.', 2)[0]
+                    env.ONESUB_DATABASE_NAME = output('postgres_database_name')
+                    env.ONESUB_DB_USERNAME = output('postgres_admin_username')
+                    env.ONESUB_DB_URL =
+                        "jdbc:postgresql://${postgresFqdn}:5432/${env.ONESUB_DATABASE_NAME}?sslmode=require"
+                    env.ONESUB_DOMAIN = output('domain_name')
+                    env.ONESUB_STORAGE_CONTAINER = 'onesub-artifacts'
+                }
+            }
+        }
+
+        stage('Allow Jenkins access to retained resources') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'ONESUB_ADMIN_CIDR')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        jenkins_ip="${ONESUB_ADMIN_CIDR%/*}"
+                        case "$jenkins_ip" in
+                            *:* | *[!0-9.]* | "") echo "ONESUB_ADMIN_CIDR must be an IPv4 /32." >&2; exit 1 ;;
+                        esac
+
+                        az storage account network-rule add \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --account-name "$ONESUB_STORAGE_ACCOUNT" \
+                            --ip-address "$jenkins_ip" \
+                            --only-show-errors \
+                            --output none
+
+                        for vault in \
+                            "$ONESUB_FRONTEND_KEY_VAULT" \
+                            "$ONESUB_BACKEND_KEY_VAULT" \
+                            "$ONESUB_OBSERVABILITY_KEY_VAULT"
+                        do
+                            az keyvault network-rule add \
+                                --name "$vault" \
+                                --ip-address "$jenkins_ip" \
+                                --only-show-errors \
+                                --output none
+                        done
+
+                        az postgres flexible-server firewall-rule update \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_POSTGRES_SERVER" \
+                            --rule-name jenkins-deployment-host \
+                            --start-ip-address "$jenkins_ip" \
+                            --end-ip-address "$jenkins_ip" \
+                            --only-show-errors \
+                            --output none
+                    '''
+                }
+            }
+        }
+
+        stage('Start POC resources') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        for setting in onesub-poc-frontend-hours onesub-poc-backend-hours; do
+                            az monitor autoscale update \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$setting" \
+                                --enabled false \
+                                --only-show-errors \
+                                --output none
+                        done
+
+                        postgres_state=$(az postgres flexible-server show \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_POSTGRES_SERVER" \
+                            --query state \
+                            --output tsv)
+                        if [ "$postgres_state" != "Ready" ]; then
+                            az postgres flexible-server start \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$ONESUB_POSTGRES_SERVER" \
+                                --only-show-errors \
+                                --output none
+                        fi
+
+                        attempt=1
+                        while [ "$attempt" -le 24 ]; do
+                            postgres_state=$(az postgres flexible-server show \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$ONESUB_POSTGRES_SERVER" \
+                                --query state \
+                                --output tsv)
+                            if [ "$postgres_state" = "Ready" ]; then
+                                break
+                            fi
+                            attempt=$((attempt + 1))
+                            sleep 10
+                        done
+                        if [ "$postgres_state" != "Ready" ]; then
+                            echo "PostgreSQL did not become Ready within four minutes." >&2
+                            exit 1
+                        fi
+
+                        az vmss scale \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_FRONTEND_VMSS" \
+                            --new-capacity 1 \
+                            --only-show-errors \
+                            --output none
+                        az vmss scale \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_BACKEND_VMSS" \
+                            --new-capacity 1 \
+                            --only-show-errors \
+                            --output none
+                    '''
+                }
+            }
+        }
+
+        stage('Stop POC resources') {
+            when {
+                expression { params.ACTION == 'DOWN' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        for setting in onesub-poc-frontend-hours onesub-poc-backend-hours; do
+                            az monitor autoscale update \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$setting" \
+                                --enabled false \
+                                --only-show-errors \
+                                --output none
+                        done
+
+                        az vmss scale \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_FRONTEND_VMSS" \
+                            --new-capacity 0 \
+                            --only-show-errors \
+                            --output none
+                        az vmss scale \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_BACKEND_VMSS" \
+                            --new-capacity 0 \
+                            --only-show-errors \
+                            --output none
+
+                        postgres_state=$(az postgres flexible-server show \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_POSTGRES_SERVER" \
+                            --query state \
+                            --output tsv)
+                        if [ "$postgres_state" != "Stopped" ]; then
+                            az postgres flexible-server stop \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$ONESUB_POSTGRES_SERVER" \
+                                --only-show-errors \
+                                --output none
+                        fi
+
+                        attempt=1
+                        while [ "$attempt" -le 24 ]; do
+                            postgres_state=$(az postgres flexible-server show \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$ONESUB_POSTGRES_SERVER" \
+                                --query state \
+                                --output tsv)
+                            if [ "$postgres_state" = "Stopped" ]; then
+                                break
+                            fi
+                            attempt=$((attempt + 1))
+                            sleep 10
+                        done
+                        if [ "$postgres_state" != "Stopped" ]; then
+                            echo "PostgreSQL did not become Stopped within four minutes." >&2
+                            exit 1
+                        fi
+                    '''
+                }
+            }
+        }
+
+        stage('Download backend artifact') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(
+                        credentialsId: 'onesub-azure-artifacts-read-pat',
+                        variable: 'AZURE_ARTIFACTS_PAT'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        settings_file="$(mktemp "${TMPDIR:-/tmp}/onesub-maven-settings.XXXXXX")"
+                        trap 'rm -f "$settings_file"' EXIT
+                        python3 onesub-backend/scripts/create-azure-artifacts-settings.py "$settings_file"
+                        mkdir -p "$(dirname "$ONESUB_BACKEND_JAR")"
+                        rm -f "$ONESUB_BACKEND_JAR"
+                        cd onesub-backend
+                        ./mvnw -B -s "$settings_file" \
+                            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+                            -Dartifact="com.onesub:onesub-backend:${ONESUB_ARTIFACT_VERSION}:jar" \
+                            -DoutputDirectory="$(dirname "$ONESUB_BACKEND_JAR")"
+                        test -s "$ONESUB_BACKEND_JAR"
+                    '''
+                }
+            }
+        }
+
+        stage('Build and test frontend') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    node --version
+                    npm --version
+                    cd onesub-frontend
+                    npm ci
+                    npm run test
+                    npm run build
+                '''
+            }
+        }
+
+        stage('Publish runtime database secrets') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'ONESUB_DB_PASSWORD')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        export ONESUB_DB_URL
+                        export ONESUB_DB_USERNAME
+                        export ONESUB_BACKEND_KEY_VAULT
+                        bash onesub-infrastructure/scripts/publish-runtime-secrets.sh
+                    '''
+                }
+            }
+        }
+
+        stage('Run Flyway migrations') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'ONESUB_DB_PASSWORD'),
+                    string(
+                        credentialsId: 'onesub-azure-artifacts-read-pat',
+                        variable: 'AZURE_ARTIFACTS_PAT'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        settings_file="$(mktemp "${TMPDIR:-/tmp}/onesub-maven-settings.XXXXXX")"
+                        trap 'rm -f "$settings_file"' EXIT
+                        python3 onesub-backend/scripts/create-azure-artifacts-settings.py "$settings_file"
+                        export ONESUB_FLYWAY_URL="$ONESUB_DB_URL"
+                        export ONESUB_DB_USERNAME="$ONESUB_DB_USERNAME"
+                        attempt=1
+                        while ! (cd onesub-backend && ./mvnw -B -s "$settings_file" flyway:migrate); do
+                            if [ "$attempt" -ge 6 ]; then
+                                echo "Flyway migration failed after six attempts." >&2
+                                exit 1
+                            fi
+                            attempt=$((attempt + 1))
+                            sleep 15
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Validate retained TLS bundle') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        az keyvault secret show \
+                            --vault-name "$ONESUB_FRONTEND_KEY_VAULT" \
+                            --name onesub-tls-bundle \
+                            --query id \
+                            --only-show-errors \
+                            --output none
+                    '''
+                }
+            }
+        }
+
+        stage('Publish application artifacts') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        export ONESUB_STORAGE_ACCOUNT
+                        export ONESUB_STORAGE_CONTAINER
+                        export ONESUB_RELEASE
+                        export ONESUB_BACKEND_JAR
+                        bash onesub-infrastructure/scripts/publish-artifacts.sh
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy and verify POC') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+                        for vmss in "$ONESUB_FRONTEND_VMSS" "$ONESUB_BACKEND_VMSS"; do
+                            if [ "$vmss" = "$ONESUB_FRONTEND_VMSS" ]; then
+                                service_name="frontend"
+                            else
+                                service_name="backend"
+                            fi
+                            instance_ids=$(az vmss list-instances \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$vmss" \
+                                --query '[].instanceId' \
+                                --output tsv)
+                            if [ -z "$instance_ids" ]; then
+                                echo "No $service_name instances are running." >&2
+                                exit 1
+                            fi
+                            while IFS= read -r instance_id; do
+                                [ -n "$instance_id" ] || continue
+                                az vmss run-command invoke \
+                                    --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                    --name "$vmss" \
+                                    --instance-id "$instance_id" \
+                                    --command-id RunShellScript \
+                                    --scripts 'cloud-init status --wait >/dev/null && systemctl start onesub-refresh.service' \
+                                    --only-show-errors \
+                                    --output none
+                            done <<EOF
+$instance_ids
+EOF
+                        done
+
+                        curl --fail --show-error --retry 12 --retry-delay 10 --retry-all-errors \
+                            --resolve "$ONESUB_DOMAIN:443:$ONESUB_FRONTEND_IP" \
+                            "https://$ONESUB_DOMAIN/api/v1/auth/csrf"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                if (params.ACTION == 'DOWN') {
+                    echo 'POC compute is stopped. PostgreSQL is stopped; vaults, storage, Terraform state, and database data remain.'
+                } else {
+                    echo 'POC compute is running and the application was verified.'
+                }
+            }
+        }
+    }
+}
