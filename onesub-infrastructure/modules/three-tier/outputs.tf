@@ -57,3 +57,7 @@ output "backend_stopped_alert_rule_name" {
 output "database_unavailable_alert_rule_name" {
   value = azurerm_monitor_scheduled_query_rules_alert.database_unavailable.name
 }
+
+output "payment_endpoint_alert_rule_name" {
+  value = azurerm_monitor_scheduled_query_rules_alert.payment_endpoint_5xx.name
+}

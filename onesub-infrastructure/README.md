@@ -72,6 +72,40 @@ deployment or create a PR. Azure SRE Agent should compare the deployment
 timeline and GitHub history before suggesting a PR, and remediation should
 require approval.
 
+## Payment endpoint code-failure demo
+
+This branch adds an opt-in payment failure in `PaymentService`. It is off by
+default and is scoped to the payment endpoints; it does not alter data and
+does not change database or frontend availability. The alert
+`onesub-poc-payment-endpoint-5xx` matches 5xx from payment paths. The service
+logs `ONESUB_PAYMENT_DEMO_FAILURE` with a stack trace for SRE investigation.
+
+1. Deploy a backend artifact built from `feature/poc-sre-payment-demo`.
+2. Run `ACTION=UP` with that artifact version and approve the Terraform plan
+   to create the payment alert.
+3. Run `ACTION=SCENARIO`, `SCENARIO_ACTION=PAYMENT_FAILURE`.
+4. Sign in to `https://onesub.in`, open **Payments**, and select a subscription
+   that belongs to your account. The page calls
+   `GET /api/v1/subscriptions/{id}/payments`. Repeat once if needed.
+5. In Azure SRE Agent, use the prompt below. Configure a response plan for
+   severity `Sev2` and title `onesub-poc-payment-endpoint-5xx`.
+6. Run `ACTION=SCENARIO`, `SCENARIO_ACTION=RESTORE_PAYMENT` after the demo.
+
+Suggested prompt:
+
+> Investigate `onesub-poc-payment-endpoint-5xx` in `onesub-poc-rg`. Correlate
+> nginx HTTP 5xx, backend syslog and the deployed artifact/revision. Scan
+> `amol1501/Onesub` on `feature/poc-sre-payment-demo`, starting at
+> `PaymentService.java` and `PaymentController.java`. Identify the exact source
+> and propose a minimal code remediation with a regression test. Create a
+> draft PR against `feature/poc-sre-payment-demo` for my review; do not merge
+> or deploy it. Show the evidence and PR link.
+
+The SRE Agent needs GitHub access with permission to create a PR and a
+connected Log Analytics workspace. The fault flag can be disabled without
+changing code; the PR should fix the cause and add a test rather than merely
+turning off the flag.
+
 The scenario script can also be run directly on the Jenkins agent:
 
 ```sh

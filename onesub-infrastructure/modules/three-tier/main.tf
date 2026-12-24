@@ -774,3 +774,35 @@ resource "azurerm_monitor_scheduled_query_rules_alert" "database_unavailable" {
 
   tags = var.tags
 }
+
+resource "azurerm_monitor_scheduled_query_rules_alert" "payment_endpoint_5xx" {
+  name                = "${var.name_prefix}-payment-endpoint-5xx"
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  data_source_id      = azurerm_log_analytics_workspace.onesub.id
+  description         = "Alerts when the OneSub payment endpoints return HTTP 5xx; investigate application code and recent deployments."
+  enabled             = true
+  severity            = 2
+  frequency           = 5
+  time_window         = 5
+  query_type          = "ResultCount"
+  query               = <<-KQL
+    Syslog
+    | where TimeGenerated >= ago(5m)
+    | where SyslogMessage contains "onesub_nginx"
+    | where SyslogMessage matches regex @"/api/v1/(subscriptions/[0-9]+/payments|payments(/[0-9]+)?)"
+    | where SyslogMessage matches regex @"\s(500|502|503|504)\s"
+    | project TimeGenerated, Computer, SyslogMessage
+  KQL
+
+  trigger {
+    operator  = "GreaterThan"
+    threshold = 0
+  }
+
+  action {
+    action_group = [azurerm_monitor_action_group.sre.id]
+  }
+
+  tags = var.tags
+}

@@ -22,11 +22,52 @@ case "$scenario" in
     restore-db)
         service_action=""
         ;;
+    payment-failure|restore-payment)
+        service_action=""
+        ;;
     *)
-        echo "Usage: $0 {stop-backend|restore-backend|stop-db|restore-db}" >&2
+        echo "Usage: $0 {stop-backend|restore-backend|stop-db|restore-db|payment-failure|restore-payment}" >&2
         exit 2
         ;;
 esac
+
+if [ "$scenario" = "payment-failure" ] || [ "$scenario" = "restore-payment" ]; then
+    instance_ids=$(az vmss list-instances \
+        --resource-group "$resource_group" \
+        --name "$backend_vmss" \
+        --query '[].instanceId' \
+        --output tsv)
+    if [ -z "$instance_ids" ]; then
+        echo "No backend VMSS instances are running." >&2
+        exit 1
+    fi
+
+    if [ "$scenario" = "payment-failure" ]; then
+        service_command='install -d -m 0755 /etc/systemd/system/onesub-backend.service.d; printf "%s\n" "[Service]" "Environment=ONESUB_PAYMENT_DEMO_FAILURE=true" > /etc/systemd/system/onesub-backend.service.d/onesub-payment-demo.conf; systemctl daemon-reload; systemctl restart onesub-backend.service'
+    else
+        service_command='rm -f /etc/systemd/system/onesub-backend.service.d/onesub-payment-demo.conf; systemctl daemon-reload; systemctl restart onesub-backend.service'
+    fi
+
+    while IFS= read -r instance_id; do
+        [ -n "$instance_id" ] || continue
+        az vmss run-command invoke \
+            --resource-group "$resource_group" \
+            --name "$backend_vmss" \
+            --instance-id "$instance_id" \
+            --command-id RunShellScript \
+            --scripts "$service_command" \
+            --only-show-errors \
+            --output none
+    done <<< "$instance_ids"
+
+    if [ "$scenario" = "payment-failure" ]; then
+        echo "Payment failure enabled. Open the authenticated OneSub Payments page and select a subscription."
+        echo "After the demo, run RESTORE_PAYMENT; the fault is not enabled by default."
+    else
+        echo "Payment failure disabled. The backend was restarted."
+    fi
+    exit 0
+fi
 
 if [ "$scenario" = "stop-db" ] || [ "$scenario" = "restore-db" ]; then
     if [ "$scenario" = "stop-db" ]; then

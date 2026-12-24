@@ -29,7 +29,9 @@ pipeline {
                 'STOP_BACKEND',
                 'RESTORE_BACKEND',
                 'STOP_DB',
-                'RESTORE_DB'
+                'RESTORE_DB',
+                'PAYMENT_FAILURE',
+                'RESTORE_PAYMENT'
             ],
             description: 'Used only when ACTION=SCENARIO.'
         )
@@ -62,8 +64,11 @@ pipeline {
                         env.ONESUB_BACKEND_JAR =
                             "${env.WORKSPACE}/onesub-backend/target/deploy-artifact/onesub-backend-${artifactVersion}.jar"
                     } else if (params.ACTION == 'SCENARIO') {
-                        if (!(params.SCENARIO_ACTION in ['STOP_BACKEND', 'RESTORE_BACKEND', 'STOP_DB', 'RESTORE_DB'])) {
-                            error('SCENARIO_ACTION must be STOP_BACKEND, RESTORE_BACKEND, STOP_DB, or RESTORE_DB.')
+                        if (!(params.SCENARIO_ACTION in [
+                            'STOP_BACKEND', 'RESTORE_BACKEND', 'STOP_DB', 'RESTORE_DB',
+                            'PAYMENT_FAILURE', 'RESTORE_PAYMENT'
+                        ])) {
+                            error('SCENARIO_ACTION must be STOP_BACKEND, RESTORE_BACKEND, STOP_DB, RESTORE_DB, PAYMENT_FAILURE, or RESTORE_PAYMENT.')
                         }
                     } else if (params.ACTION != 'DOWN') {
                         error('ACTION must be UP, DOWN, or SCENARIO.')
@@ -262,6 +267,8 @@ pipeline {
                             RESTORE_BACKEND) scenario="restore-backend" ;;
                             STOP_DB) scenario="stop-db" ;;
                             RESTORE_DB) scenario="restore-db" ;;
+                            PAYMENT_FAILURE) scenario="payment-failure" ;;
+                            RESTORE_PAYMENT) scenario="restore-payment" ;;
                             *) echo "Unsupported SCENARIO_ACTION: $SCENARIO_ACTION" >&2; exit 1 ;;
                         esac
                         export ONESUB_RESOURCE_GROUP
