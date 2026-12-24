@@ -616,3 +616,115 @@ resource "azurerm_monitor_autoscale_setting" "backend" {
     }
   }
 }
+
+resource "azurerm_log_analytics_workspace" "onesub" {
+  name                = "${var.name_prefix}-law"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  sku                 = "PerGB2018"
+  retention_in_days   = 30
+  daily_quota_gb      = 1
+  tags                = var.tags
+}
+
+resource "azurerm_monitor_data_collection_rule" "syslog" {
+  name                = "${var.name_prefix}-syslog-dcr"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  kind                = "Linux"
+  tags                = var.tags
+
+  data_sources {
+    syslog {
+      name           = "onesub-syslog"
+      facility_names = ["*"]
+      log_levels     = ["*"]
+      streams        = ["Microsoft-Syslog"]
+    }
+  }
+
+  destinations {
+    log_analytics {
+      name                  = "onesub-log-analytics"
+      workspace_resource_id = azurerm_log_analytics_workspace.onesub.id
+    }
+  }
+
+  data_flow {
+    streams      = ["Microsoft-Syslog"]
+    destinations = ["onesub-log-analytics"]
+  }
+}
+
+resource "azurerm_virtual_machine_scale_set_extension" "frontend_ama" {
+  name                         = "AzureMonitorLinuxAgent"
+  virtual_machine_scale_set_id = azurerm_linux_virtual_machine_scale_set.frontend.id
+  publisher                    = "Microsoft.Azure.Monitor"
+  type                         = "AzureMonitorLinuxAgent"
+  type_handler_version         = "1.46"
+  auto_upgrade_minor_version   = true
+  automatic_upgrade_enabled    = true
+  settings                     = jsonencode({})
+}
+
+resource "azurerm_virtual_machine_scale_set_extension" "backend_ama" {
+  name                         = "AzureMonitorLinuxAgent"
+  virtual_machine_scale_set_id = azurerm_linux_virtual_machine_scale_set.backend.id
+  publisher                    = "Microsoft.Azure.Monitor"
+  type                         = "AzureMonitorLinuxAgent"
+  type_handler_version         = "1.46"
+  auto_upgrade_minor_version   = true
+  automatic_upgrade_enabled    = true
+  settings                     = jsonencode({})
+}
+
+resource "azurerm_monitor_data_collection_rule_association" "frontend" {
+  name                    = "onesub-frontend-syslog"
+  target_resource_id      = azurerm_linux_virtual_machine_scale_set.frontend.id
+  data_collection_rule_id = azurerm_monitor_data_collection_rule.syslog.id
+}
+
+resource "azurerm_monitor_data_collection_rule_association" "backend" {
+  name                    = "onesub-backend-syslog"
+  target_resource_id      = azurerm_linux_virtual_machine_scale_set.backend.id
+  data_collection_rule_id = azurerm_monitor_data_collection_rule.syslog.id
+}
+
+resource "azurerm_monitor_action_group" "sre" {
+  name                = "${var.name_prefix}-sre-alerts"
+  resource_group_name = var.resource_group_name
+  short_name          = "onesub-sre"
+  location            = "global"
+  enabled             = true
+  tags                = var.tags
+}
+
+resource "azurerm_monitor_scheduled_query_rules_alert" "backend_stopped" {
+  name                = "${var.name_prefix}-backend-stopped"
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  data_source_id      = azurerm_log_analytics_workspace.onesub.id
+  description         = "Alerts when the OneSub backend systemd service is stopped."
+  enabled             = true
+  severity            = 2
+  frequency           = 5
+  time_window         = 5
+  query_type          = "ResultCount"
+  query               = <<-KQL
+    Syslog
+    | where TimeGenerated >= ago(5m)
+    | where SyslogMessage has "onesub-backend.service"
+    | where SyslogMessage has "Stopped"
+  KQL
+
+  trigger {
+    operator  = "GreaterThan"
+    threshold = 0
+  }
+
+  action {
+    action_group = [azurerm_monitor_action_group.sre.id]
+  }
+
+  tags = var.tags
+}

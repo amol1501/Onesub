@@ -15,13 +15,18 @@ pipeline {
     parameters {
         choice(
             name: 'ACTION',
-            choices: ['UP', 'DOWN'],
-            description: 'UP starts the existing POC resources; DOWN stops compute and PostgreSQL while retaining vaults, storage, state, and data.'
+            choices: ['UP', 'DOWN', 'SCENARIO'],
+            description: 'UP starts the POC; DOWN stops compute and PostgreSQL; SCENARIO runs a controlled SRE alert demo.'
         )
         string(
             name: 'ONESUB_ARTIFACT_VERSION',
             defaultValue: '',
             description: 'Required for UP: exact backend artifact version published by the OneSub CI job.'
+        )
+        choice(
+            name: 'SCENARIO_ACTION',
+            choices: ['STOP_BACKEND', 'RESTORE_BACKEND'],
+            description: 'Used only when ACTION=SCENARIO.'
         )
     }
 
@@ -51,8 +56,12 @@ pipeline {
                         env.ONESUB_RELEASE = artifactVersion
                         env.ONESUB_BACKEND_JAR =
                             "${env.WORKSPACE}/onesub-backend/target/deploy-artifact/onesub-backend-${artifactVersion}.jar"
+                    } else if (params.ACTION == 'SCENARIO') {
+                        if (!(params.SCENARIO_ACTION in ['STOP_BACKEND', 'RESTORE_BACKEND'])) {
+                            error('SCENARIO_ACTION must be STOP_BACKEND or RESTORE_BACKEND.')
+                        }
                     } else if (params.ACTION != 'DOWN') {
-                        error('ACTION must be UP or DOWN.')
+                        error('ACTION must be UP, DOWN, or SCENARIO.')
                     }
                 }
             }
@@ -114,6 +123,144 @@ pipeline {
                         "jdbc:postgresql://${postgresFqdn}:5432/${env.ONESUB_DATABASE_NAME}?sslmode=require"
                     env.ONESUB_DOMAIN = output('domain_name')
                     env.ONESUB_STORAGE_CONTAINER = 'onesub-artifacts'
+                }
+            }
+        }
+
+        stage('Plan POC observability changes') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr'),
+                    string(credentialsId: 'onesub-ssh-public-key', variable: 'TF_VAR_ssh_public_key'),
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'TF_VAR_postgres_admin_password')
+                ]) {
+                    dir('onesub-infrastructure') {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            terraform plan -input=false -out=poc-observability.tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Approve POC observability changes') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                input(
+                    message: 'Review the POC Terraform plan. It adds Log Analytics, AMA, syslog collection, and the backend-stopped alert.',
+                    ok: 'Apply observability plan'
+                )
+            }
+        }
+
+        stage('Apply POC observability changes') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'onesub-admin-cidr', variable: 'TF_VAR_admin_cidr'),
+                    string(credentialsId: 'onesub-ssh-public-key', variable: 'TF_VAR_ssh_public_key'),
+                    string(credentialsId: 'onesub-postgres-admin-password', variable: 'TF_VAR_postgres_admin_password')
+                ]) {
+                    dir('onesub-infrastructure') {
+                        sh '''
+                            set -eu
+                            set +x
+                            export TF_VAR_subscription_id="$ARM_SUBSCRIPTION_ID"
+                            terraform apply -input=false -auto-approve poc-observability.tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Upgrade POC VMSS instances') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        for vmss in "$ONESUB_FRONTEND_VMSS" "$ONESUB_BACKEND_VMSS"; do
+                            instance_ids=$(az vmss list-instances \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$vmss" \
+                                --query '[].instanceId' \
+                                --output tsv)
+                            while IFS= read -r instance_id; do
+                                [ -n "$instance_id" ] || continue
+                                az vmss update-instances \
+                                    --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                    --name "$vmss" \
+                                    --instance-ids "$instance_id" \
+                                    --only-show-errors \
+                                    --output none
+                            done <<< "$instance_ids"
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Run controlled SRE scenario') {
+            when {
+                expression { params.ACTION == 'SCENARIO' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        case "$SCENARIO_ACTION" in
+                            STOP_BACKEND) scenario="stop" ;;
+                            RESTORE_BACKEND) scenario="restore" ;;
+                            *) echo "Unsupported SCENARIO_ACTION: $SCENARIO_ACTION" >&2; exit 1 ;;
+                        esac
+                        export ONESUB_RESOURCE_GROUP
+                        export ONESUB_BACKEND_VMSS
+                        bash onesub-infrastructure/scripts/sre-backend-service-scenario.sh "$scenario"
+                    '''
                 }
             }
         }
@@ -566,10 +713,15 @@ EOF
     }
 
     post {
+        always {
+            sh 'rm -f onesub-infrastructure/poc-observability.tfplan'
+        }
         success {
             script {
                 if (params.ACTION == 'DOWN') {
                     echo 'POC compute is stopped. PostgreSQL is stopped; vaults, storage, Terraform state, and database data remain.'
+                } else if (params.ACTION == 'SCENARIO') {
+                    echo 'Controlled SRE scenario completed. Use Azure SRE Agent to investigate and remediate.'
                 } else {
                     echo 'POC compute is running and the application was verified.'
                 }

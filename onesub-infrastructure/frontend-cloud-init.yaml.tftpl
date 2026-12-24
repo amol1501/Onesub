@@ -4,6 +4,7 @@ packages:
   - nginx
   - openssl
   - python3
+  - rsyslog
 
 write_files:
   - path: /etc/onesub/node.env
@@ -48,8 +49,17 @@ write_files:
 
       [Install]
       WantedBy=timers.target
+  - path: /etc/systemd/journald.conf.d/onesub.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Journal]
+      ForwardToSyslog=yes
+      MaxLevelSyslog=debug
 
 runcmd:
+  - [systemctl, enable, --now, rsyslog]
+  - [systemctl, restart, systemd-journald]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, nginx]
   - [systemctl, enable, --now, onesub-refresh.timer]

@@ -62,3 +62,13 @@ output "backend_vmss_name" {
   description = "Name of the backend virtual machine scale set."
   value       = module.three_tier.backend_vmss_name
 }
+
+output "log_analytics_workspace_name" {
+  description = "Log Analytics workspace receiving VMSS syslog."
+  value       = module.three_tier.log_analytics_workspace_name
+}
+
+output "backend_stopped_alert_rule_name" {
+  description = "Log alert that detects the OneSub backend service stopping."
+  value       = module.three_tier.backend_stopped_alert_rule_name
+}

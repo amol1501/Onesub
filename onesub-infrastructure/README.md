@@ -27,3 +27,45 @@ running PostgreSQL during development; production services do not use Docker.
 The existing resource group and VNet keep their `onesub-poc-*` names so
 Terraform can preserve and reuse the shared Azure foundation. Renaming those
 resources is intentionally outside this cleanup.
+
+## VMSS syslog and SRE demo
+
+The three-tier module creates a Log Analytics workspace, an Azure Monitor
+Data Collection Rule (DCR), and Azure Monitor Agent extensions for both VMSS
+resources. The DCR collects Linux syslog from both the frontend and backend
+instances. The cloud-init templates enable `rsyslog` and forward journald
+messages to syslog so systemd service failures are visible in Log Analytics.
+
+The module also creates a scheduled log alert named
+`onesub-poc-backend-stopped`. It fires when syslog contains both
+`onesub-backend.service` and `Stopped` within five minutes. The alert action
+group is intentionally empty; connect Azure SRE Agent to the alert in the Azure
+portal or configure the SRE Agent's alert integration separately.
+
+Run the controlled scenario through the `one sub-on-demand` Jenkins job:
+
+1. Set `ACTION=SCENARIO`.
+2. Set `SCENARIO_ACTION=STOP_BACKEND`.
+3. Wait for the alert to appear in Log Analytics and Azure Monitor.
+4. Ask Azure SRE Agent to investigate the alert and remediate the backend
+   service with approval.
+5. Set `ACTION=SCENARIO` and `SCENARIO_ACTION=RESTORE_BACKEND` to restore the
+   service if SRE Agent did not do so.
+
+The scenario script can also be run directly on the Jenkins agent:
+
+```sh
+ONESUB_RESOURCE_GROUP=onesub-poc-rg \
+ONESUB_BACKEND_VMSS=onesub-poc-backend-vmss \
+bash onesub-infrastructure/scripts/sre-backend-service-scenario.sh stop
+```
+
+Use `restore` instead of `stop` to start the service again.
+
+For the SRE Agent demo, use this prompt:
+
+> Investigate the OneSub backend stopped alert in `onesub-poc-rg`. Correlate
+> the VMSS syslog, Azure Monitor alert, backend service state, and frontend
+> endpoint. Identify the root cause and, after approval, start the
+> `onesub-backend.service` on the backend VMSS. Verify
+> `https://onesub.in/api/v1/auth/csrf` returns HTTP 200.

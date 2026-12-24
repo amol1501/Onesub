@@ -3,6 +3,7 @@ package_update: true
 packages:
   - openjdk-21-jre-headless
   - python3
+  - rsyslog
 
 write_files:
   - path: /etc/onesub/node.env
@@ -71,11 +72,20 @@ write_files:
 
       [Install]
       WantedBy=timers.target
+  - path: /etc/systemd/journald.conf.d/onesub.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Journal]
+      ForwardToSyslog=yes
+      MaxLevelSyslog=debug
 
 runcmd:
   - [useradd, --system, --home-dir, /var/lib/onesub, --shell, /usr/sbin/nologin, onesub]
   - [install, -d, -o, root, -g, root, -m, "0755", /opt/onesub/releases]
   - [install, -d, -o, onesub, -g, onesub, -m, "0750", /var/lib/onesub]
+  - [systemctl, enable, --now, rsyslog]
+  - [systemctl, restart, systemd-journald]
   - [systemctl, daemon-reload]
   - [systemctl, enable, onesub-backend.service]
   - [systemctl, enable, --now, onesub-refresh.timer]

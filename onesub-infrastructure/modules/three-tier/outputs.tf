@@ -45,3 +45,11 @@ output "frontend_vmss_name" {
 output "backend_vmss_name" {
   value = azurerm_linux_virtual_machine_scale_set.backend.name
 }
+
+output "log_analytics_workspace_name" {
+  value = azurerm_log_analytics_workspace.onesub.name
+}
+
+output "backend_stopped_alert_rule_name" {
+  value = azurerm_monitor_scheduled_query_rules_alert.backend_stopped.name
+}
