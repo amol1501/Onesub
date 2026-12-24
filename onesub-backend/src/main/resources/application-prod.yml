@@ -23,5 +23,3 @@ server:
 onesub:
   email:
     provider: ${ONESUB_EMAIL_PROVIDER:log}
-  payment:
-    demo-failure: ${ONESUB_PAYMENT_DEMO_FAILURE:false}
