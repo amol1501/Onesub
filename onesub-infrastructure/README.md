@@ -42,6 +42,11 @@ The module also creates a scheduled log alert named
 group is intentionally empty; connect Azure SRE Agent to the alert in the Azure
 portal or configure the SRE Agent's alert integration separately.
 
+The module also creates `onesub-poc-database-unavailable`. It correlates
+backend database exception logs with Nginx HTTP 500, 502, 503, or 504 access
+records forwarded to syslog within five minutes. The alert is designed for database-outage and
+bad-deployment investigations, not ordinary application errors.
+
 Run the controlled scenario through the `one sub-on-demand` Jenkins job:
 
 1. Set `ACTION=SCENARIO`.
@@ -52,15 +57,31 @@ Run the controlled scenario through the `one sub-on-demand` Jenkins job:
 5. Set `ACTION=SCENARIO` and `SCENARIO_ACTION=RESTORE_BACKEND` to restore the
    service if SRE Agent did not do so.
 
+For the database outage scenario:
+
+1. Set `ACTION=SCENARIO`.
+2. Set `SCENARIO_ACTION=STOP_DB`.
+3. Wait for the database-unavailable alert and inspect PostgreSQL state,
+   backend database exception logs, and Nginx 5xx access records.
+4. Ask Azure SRE Agent to inspect recent GitHub PRs and suggest a pull request
+   when a bad deployment changed database configuration or code.
+5. Set `SCENARIO_ACTION=RESTORE_DB` to restore PostgreSQL.
+
+The alert correlates evidence; it does not automatically claim a bad
+deployment or create a PR. Azure SRE Agent should compare the deployment
+timeline and GitHub history before suggesting a PR, and remediation should
+require approval.
+
 The scenario script can also be run directly on the Jenkins agent:
 
 ```sh
 ONESUB_RESOURCE_GROUP=onesub-poc-rg \
 ONESUB_BACKEND_VMSS=onesub-poc-backend-vmss \
-bash onesub-infrastructure/scripts/sre-backend-service-scenario.sh stop
+bash onesub-infrastructure/scripts/sre-backend-service-scenario.sh stop-backend
 ```
 
-Use `restore` instead of `stop` to start the service again.
+Use `stop-backend` or `restore-backend` for the backend service scenario.
+Use `stop-db` or `restore-db` for the database outage scenario.
 
 For the SRE Agent demo, use this prompt:
 

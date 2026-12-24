@@ -56,6 +56,11 @@ write_files:
       [Journal]
       ForwardToSyslog=yes
       MaxLevelSyslog=debug
+  - path: /etc/nginx/conf.d/onesub-syslog.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      access_log syslog:server=unix:/dev/log,facility=local6,tag=onesub_nginx combined;
 
 runcmd:
   - [systemctl, enable, --now, rsyslog]

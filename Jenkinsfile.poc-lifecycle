@@ -25,7 +25,12 @@ pipeline {
         )
         choice(
             name: 'SCENARIO_ACTION',
-            choices: ['STOP_BACKEND', 'RESTORE_BACKEND'],
+            choices: [
+                'STOP_BACKEND',
+                'RESTORE_BACKEND',
+                'STOP_DB',
+                'RESTORE_DB'
+            ],
             description: 'Used only when ACTION=SCENARIO.'
         )
     }
@@ -57,8 +62,8 @@ pipeline {
                         env.ONESUB_BACKEND_JAR =
                             "${env.WORKSPACE}/onesub-backend/target/deploy-artifact/onesub-backend-${artifactVersion}.jar"
                     } else if (params.ACTION == 'SCENARIO') {
-                        if (!(params.SCENARIO_ACTION in ['STOP_BACKEND', 'RESTORE_BACKEND'])) {
-                            error('SCENARIO_ACTION must be STOP_BACKEND or RESTORE_BACKEND.')
+                        if (!(params.SCENARIO_ACTION in ['STOP_BACKEND', 'RESTORE_BACKEND', 'STOP_DB', 'RESTORE_DB'])) {
+                            error('SCENARIO_ACTION must be STOP_BACKEND, RESTORE_BACKEND, STOP_DB, or RESTORE_DB.')
                         }
                     } else if (params.ACTION != 'DOWN') {
                         error('ACTION must be UP, DOWN, or SCENARIO.')
@@ -253,13 +258,57 @@ pipeline {
                             --output none
                         az account set --subscription "$ARM_SUBSCRIPTION_ID"
                         case "$SCENARIO_ACTION" in
-                            STOP_BACKEND) scenario="stop" ;;
-                            RESTORE_BACKEND) scenario="restore" ;;
+                            STOP_BACKEND) scenario="stop-backend" ;;
+                            RESTORE_BACKEND) scenario="restore-backend" ;;
+                            STOP_DB) scenario="stop-db" ;;
+                            RESTORE_DB) scenario="restore-db" ;;
                             *) echo "Unsupported SCENARIO_ACTION: $SCENARIO_ACTION" >&2; exit 1 ;;
                         esac
                         export ONESUB_RESOURCE_GROUP
                         export ONESUB_BACKEND_VMSS
+                        export ONESUB_POSTGRES_SERVER
+                        export ONESUB_FRONTEND_IP
+                        export ONESUB_DOMAIN
                         bash onesub-infrastructure/scripts/sre-backend-service-scenario.sh "$scenario"
+                    '''
+                }
+            }
+        }
+
+        stage('Configure frontend syslog access logs') {
+            when {
+                expression { params.ACTION == 'UP' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'onesub-azure-client-id', variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'onesub-azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'onesub-azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                    string(credentialsId: 'onesub-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+                        az login --service-principal \
+                            --username "$ARM_CLIENT_ID" \
+                            --password "$ARM_CLIENT_SECRET" \
+                            --tenant "$ARM_TENANT_ID" \
+                            --output none
+                        az account set --subscription "$ARM_SUBSCRIPTION_ID"
+                        instance_ids=$(az vmss list-instances \
+                            --resource-group "$ONESUB_RESOURCE_GROUP" \
+                            --name "$ONESUB_FRONTEND_VMSS" \
+                            --query '[].instanceId' --output tsv)
+                        while IFS= read -r instance_id; do
+                            [ -n "$instance_id" ] || continue
+                            az vmss run-command invoke \
+                                --resource-group "$ONESUB_RESOURCE_GROUP" \
+                                --name "$ONESUB_FRONTEND_VMSS" \
+                                --instance-id "$instance_id" \
+                                --command-id RunShellScript \
+                                --scripts 'set -eu; printf "%s\n" "access_log syslog:server=unix:/dev/log,facility=local6,tag=onesub_nginx combined;" > /etc/nginx/conf.d/onesub-syslog.conf; nginx -t; systemctl reload nginx' \
+                                --only-show-errors --output none
+                        done <<< "$instance_ids"
                     '''
                 }
             }

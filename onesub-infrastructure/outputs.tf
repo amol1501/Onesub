@@ -72,3 +72,8 @@ output "backend_stopped_alert_rule_name" {
   description = "Log alert that detects the OneSub backend service stopping."
   value       = module.three_tier.backend_stopped_alert_rule_name
 }
+
+output "database_unavailable_alert_rule_name" {
+  description = "Log alert for database connection failures correlated with frontend HTTP 5xx responses."
+  value       = module.three_tier.database_unavailable_alert_rule_name
+}

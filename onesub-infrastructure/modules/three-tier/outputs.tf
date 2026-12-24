@@ -53,3 +53,7 @@ output "log_analytics_workspace_name" {
 output "backend_stopped_alert_rule_name" {
   value = azurerm_monitor_scheduled_query_rules_alert.backend_stopped.name
 }
+
+output "database_unavailable_alert_rule_name" {
+  value = azurerm_monitor_scheduled_query_rules_alert.database_unavailable.name
+}
